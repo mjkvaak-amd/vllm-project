@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-03
+  date_updated: 2026-12-12
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -165,7 +165,14 @@ strategy_hardware:
 
 hardware_overrides: {}
 
-strategy_overrides: {}
+strategy_overrides:
+  single_node_tep:
+    hardware_overrides:
+      mi355x:
+        extra_env:
+          VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: "INT4"
+          VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16: "1"
+          VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: "64"
 
 presets:
   b300_tp8:
@@ -429,6 +436,12 @@ notes:
       features: [spec_decoding]
     body: |
       The ROCm configuration uses six draft tokens and Triton attention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
+  - title: "Quick reduce on MI355X"
+    when:
+      hardware: [mi355x]
+      strategies: [single_node_tep]
+    body: |
+      Tensor + Expert Parallel compresses the TP8 all-reduces of 64 MB and larger to INT4 with quick reduce. Smaller all-reduces, which include every decode step, stay on the exact path; quantizing those lowers the DSpark acceptance length.
 
 guide: |
   ## Runtime
