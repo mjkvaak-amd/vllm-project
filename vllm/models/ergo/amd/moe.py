@@ -51,6 +51,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
 from .ops.moe import pack_routes, rocm_aiter_relu2_mxfp4_routes
+from .token_shard import TokenShard, token_sharded_stream_supported
 
 logger = init_logger(__name__)
 
@@ -74,9 +75,11 @@ class ErgoMLP(nn.Module):
         config: ErgoConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        defer_reduce: bool = False,
     ) -> None:
         super().__init__()
         assert config.first_dense_intermediate_size is not None
+        self.defer_reduce = defer_reduce
         self.up = ColumnParallelLinear(
             config.hidden_size,
             config.first_dense_intermediate_size,
@@ -89,13 +92,21 @@ class ErgoMLP(nn.Module):
             config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            reduce_results=not defer_reduce,
             prefix=f"{prefix}.down",
         )
         self.act_fn = ReLUSquaredActivation()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, shard: TokenShard | None = None) -> torch.Tensor:
+        """With `shard`, `x` and the output hold the current rank's tokens."""
+        if shard is not None:
+            x = shard.gather(x)
         up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
+        if shard is not None:
+            return shard.reduce_scatter(output)
+        if self.defer_reduce:
+            output = tensor_model_parallel_all_reduce(output)
         return output
 
 
@@ -307,6 +318,11 @@ class ErgoMoE(nn.Module):
                     "parallelism; enable expert parallelism instead."
                 )
             routed_experts.moe_config.skip_final_all_reduce = True
+        # A token-sharded stream reduce-scatters the expert-parallel rows, so
+        # the runner leaves them unreduced on every forward.
+        self.defer_reduce = token_sharded_stream_supported(vllm_config)
+        if self.defer_reduce:
+            routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
@@ -354,7 +370,7 @@ class ErgoMoE(nn.Module):
             config.shared_intermediate_size,
             hidden_size,
             bias=False,
-            reduce_results=not self.tp_experts,
+            reduce_results=not (self.tp_experts or self.defer_reduce),
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )
@@ -434,9 +450,24 @@ class ErgoMoE(nn.Module):
         shared, _ = self.shared_down_proj(self.shared_act_fn(up))
         return shared
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, shard: TokenShard | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
-        which the block boundary applies."""
+        which the block boundary applies. With `shard`, `x` and both outputs
+        hold the current rank's tokens."""
+        if shard is not None:
+            router_logits, _ = self.gate(x)
+            router_logits = shard.gather(router_logits)
+            x = shard.gather(x)
+            shared = self._shared_expert(x)
+            routed = self.experts(hidden_states=x, router_logits=router_logits)
+            return shard.reduce_scatter(routed), shard.reduce_scatter(shared)
+        if self.defer_reduce:
+            shared = tensor_model_parallel_all_reduce(self._shared_expert(x))
+            router_logits, _ = self.gate(x)
+            routed = self.experts(hidden_states=x, router_logits=router_logits)
+            return tensor_model_parallel_all_reduce(routed), shared
         shared = self._shared_expert(x)
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None

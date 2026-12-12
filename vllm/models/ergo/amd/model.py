@@ -11,6 +11,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -31,6 +32,7 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import residual_norm
+from .token_shard import TokenShard, token_sharded_stream_supported
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -46,6 +48,7 @@ class ErgoDecoderLayer(nn.Module):
         eps = config.rms_norm_eps
         quant_config = vllm_config.quant_config
         linear_quant_config = non_expert_linear_quant_config(quant_config)
+        defer_reduce = token_sharded_stream_supported(vllm_config)
         self.attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.attention = ErgoAttention(
             config,
@@ -53,6 +56,7 @@ class ErgoDecoderLayer(nn.Module):
             vllm_config.cache_config,
             linear_quant_config,
             prefix=f"{prefix}.attention",
+            defer_reduce=defer_reduce,
         )
         self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_attention_residual = ErgoResidual(hidden_size)
@@ -71,6 +75,7 @@ class ErgoDecoderLayer(nn.Module):
                 config,
                 linear_quant_config,
                 prefix=f"{prefix}.feed_forward",
+                defer_reduce=defer_reduce,
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
@@ -81,11 +86,13 @@ class ErgoDecoderLayer(nn.Module):
         residual: torch.Tensor,
         attention_input: torch.Tensor,
         next_norm: RMSNorm,
+        shard: TokenShard | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
-        input of `next_norm`'s projection (the next block or the head)."""
+        input of `next_norm`'s projection (the next block or the head). With
+        `shard`, all of them hold the current rank's tokens."""
         residual, ffn_input = residual_norm(
-            self.attention(positions, attention_input),
+            self.attention(positions, attention_input, shard),
             residual,
             self.post_attention_norm.weight,
             self.post_attention_residual.branch_coefficient,
@@ -95,10 +102,10 @@ class ErgoDecoderLayer(nn.Module):
         )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
-            ffn_output, shared = self.feed_forward(ffn_input)
+            ffn_output, shared = self.feed_forward(ffn_input, shard)
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
         else:
-            ffn_output = self.feed_forward(ffn_input)
+            ffn_output = self.feed_forward(ffn_input, shard)
         return residual_norm(
             ffn_output,
             residual,
@@ -137,6 +144,11 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
         )
+        self.token_shard_min_tokens = (
+            envs.VLLM_ROCM_ERGO_SP_MIN_TOKENS
+            if token_sharded_stream_supported(vllm_config)
+            else 0
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -151,20 +163,32 @@ class ErgoModel(nn.Module, EagleModelMixin):
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
         residual = inputs_embeds.float()
+        num_tokens = residual.shape[0]
+        shard = None
+        if (
+            self.token_shard_min_tokens
+            and num_tokens >= self.token_shard_min_tokens
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            shard = TokenShard(num_tokens)
+            residual = shard.local(residual)
         hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
         aux_hidden_states: list[torch.Tensor] = []
         for layer_id, layer in enumerate(self.layers):
             # The aux state of layer i is the output of layer i - 1.
             if layer_id in self.aux_hidden_state_layers:
-                aux_hidden_states.append(residual.to(self.dtype))
+                aux = residual.to(self.dtype)
+                aux_hidden_states.append(aux if shard is None else shard.gather(aux))
             next_norm = (
                 self.layers[layer_id + 1].attention_norm
                 if layer_id + 1 < len(self.layers)
                 else self.norm
             )
             residual, hidden_states = layer(
-                positions, residual, hidden_states, next_norm
+                positions, residual, hidden_states, next_norm, shard
             )
+        if shard is not None:
+            hidden_states = shard.gather(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_MUSE_SP_MIN_TOKENS: int = 1024
+    VLLM_ROCM_ERGO_SP_MIN_TOKENS: int = 0
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -1386,6 +1387,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "VLLM_ROCM_MUSE_SP_MIN_TOKENS",
             os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024"),
         )
+    ),
+    # Ergo on ROCm with TP + expert parallelism: forwards of at least this many
+    # tokens keep the residual stream sharded by token across the TP ranks.
+    # Disabled by =0.
+    "VLLM_ROCM_ERGO_SP_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_ROCM_ERGO_SP_MIN_TOKENS", "0")
     ),
     # use aiter linear op if aiter ops are enabled
     # The following list of related ops

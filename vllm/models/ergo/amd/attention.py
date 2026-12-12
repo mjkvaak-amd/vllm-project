@@ -8,6 +8,7 @@ from torch import nn
 
 from vllm import _custom_ops as ops
 from vllm.config import CacheConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -18,6 +19,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 
 from ..configs import ErgoConfig
+from .token_shard import TokenShard
 
 
 class ErgoAttention(nn.Module):
@@ -28,9 +30,11 @@ class ErgoAttention(nn.Module):
         cache_config: CacheConfig | None,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        defer_reduce: bool = False,
     ) -> None:
         super().__init__()
         self.head_dim = config.head_dim
+        self.defer_reduce = defer_reduce
         self.eps = config.rms_norm_eps
         is_local = config.is_local_layer(layer_id)
         self.wqkv = QKVParallelLinear(
@@ -47,6 +51,7 @@ class ErgoAttention(nn.Module):
             config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            reduce_results=not defer_reduce,
             prefix=f"{prefix}.wo",
         )
         self.q_size = self.wqkv.num_heads * self.head_dim
@@ -85,7 +90,15 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        shard: TokenShard | None = None,
+    ) -> torch.Tensor:
+        """With `shard`, `x` and the output hold the current rank's tokens."""
+        if shard is not None:
+            x = shard.gather(x)
         qkv, _ = self.wqkv(x)
         rope = self.rotary_emb
         ops.fused_qk_norm_rope(
@@ -103,4 +116,8 @@ class ErgoAttention(nn.Module):
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         output, _ = self.wo(self.attn(q, k, v))
+        if shard is not None:
+            return shard.reduce_scatter(output)
+        if self.defer_reduce:
+            output = tensor_model_parallel_all_reduce(output)
         return output
