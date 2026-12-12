@@ -1225,6 +1225,7 @@ def test_aiter_int4_experts_reject_router_weight_on_input():
     ("backend", "arch", "activation"),
     [
         ("AITER_MXFP4_BF16", "gfx950", "SWIGLUOAI"),
+        ("AITER_MXFP4_BF16", "gfx950", "RELU2_NO_MUL"),
         ("AITER_MXFP4_MXFP8", "gfx950", "SILU"),
         ("AITER_MXFP4_MXFP4", "gfx950", "SILU"),
         ("AITER_TRITON_MXFP4_BF16", "gfx942", "SWIGLUOAI"),

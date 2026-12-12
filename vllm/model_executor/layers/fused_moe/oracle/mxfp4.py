@@ -2020,11 +2020,13 @@ _MXFP4_SCHEME_CANDIDATES: list[tuple[QuantKey, QuantKey | None]] = [
 def _mxfp4_quant_keys_for_experts(
     experts_cls: type[mk.FusedMoEExperts],
     mxfp4_backend: Mxfp4MoeBackend,
-) -> tuple[QuantKey | None, QuantKey | None]:
-    for weight_key, activation_key in _MXFP4_SCHEME_CANDIDATES:
-        if experts_cls._supports_quant_scheme(weight_key, activation_key):
-            return weight_key, activation_key
-    return kMxfp4Static, _backend_activation_key(mxfp4_backend)
+) -> list[tuple[QuantKey | None, QuantKey | None]]:
+    keys = [
+        (weight_key, activation_key)
+        for weight_key, activation_key in _MXFP4_SCHEME_CANDIDATES
+        if experts_cls._supports_quant_scheme(weight_key, activation_key)
+    ]
+    return keys or [(kMxfp4Static, _backend_activation_key(mxfp4_backend))]
 
 
 def _validate_mxfp4_experts_config(
@@ -2032,23 +2034,29 @@ def _validate_mxfp4_experts_config(
     moe_config: FusedMoEConfig,
     mxfp4_backend: Mxfp4MoeBackend,
 ) -> None:
-    """Fail closed when a caller bypasses the oracle and picks experts directly."""
+    """Fail closed when a caller bypasses the oracle and picks experts directly.
+
+    Experts implementing several schemes pass if any of them supports the
+    deployment."""
     activation_format = moe_config.activation_format
-    weight_key, activation_key = _mxfp4_quant_keys_for_experts(
+    first_reason = None
+    for weight_key, activation_key in _mxfp4_quant_keys_for_experts(
         experts_cls, mxfp4_backend
-    )
-    supported, reason = experts_cls.is_supported_config(
-        experts_cls,
-        moe_config,
-        weight_key,
-        activation_key,
-        activation_format,
-    )
-    if not supported:
-        raise ValueError(
-            f"{experts_cls.__name__} does not support this MoE deployment"
-            f"{f' since {reason}' if reason else ''}."
+    ):
+        supported, reason = experts_cls.is_supported_config(
+            experts_cls,
+            moe_config,
+            weight_key,
+            activation_key,
+            activation_format,
         )
+        if supported:
+            return
+        first_reason = first_reason or reason
+    raise ValueError(
+        f"{experts_cls.__name__} does not support this MoE deployment"
+        f"{f' since {first_reason}' if first_reason else ''}."
+    )
 
 
 def make_mxfp4_moe_kernel(
