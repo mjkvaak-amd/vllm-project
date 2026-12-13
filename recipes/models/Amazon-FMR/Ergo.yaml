@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-12
+  date_updated: 2026-12-13
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -173,6 +173,10 @@ strategy_overrides:
           VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: "INT4"
           VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16: "1"
           VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: "64"
+        # Decode graphs for all 256 sequences x (1 + 8 DSpark tokens).
+        extra_args:
+          - "--compilation-config"
+          - '{"max_cudagraph_capture_size":2304}'
 
 presets:
   b300_tp8:
@@ -442,6 +446,12 @@ notes:
       strategies: [single_node_tep]
     body: |
       Tensor + Expert Parallel compresses the TP8 all-reduces of 64 MB and larger to INT4 with quick reduce. Smaller all-reduces, which include every decode step, stay on the exact path; quantizing those lowers the DSpark acceptance length.
+  - title: "Decode CUDA graphs on MI355X"
+    when:
+      hardware: [mi355x]
+      strategies: [single_node_tep]
+    body: |
+      Ergo captures full decode-only CUDA graphs on ROCm. The default 512-token limit holds 56 requests at nine tokens each (DSpark with eight draft tokens), so decode steps with more requests would run eagerly. Raising the limit to 2304 tokens covers all 256 sequences at the cost of about 7 GiB of graph memory and a minute of capture at startup.
 
 guide: |
   ## Runtime
