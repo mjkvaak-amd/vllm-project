@@ -1028,9 +1028,11 @@ def test_aiter_route_major_permuted_idx(num_tokens, use_mask, ids_dtype):
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
 @pytest.mark.parametrize("num_tokens", [4, 130])
 @pytest.mark.parametrize("use_mask", [False, True])
-def test_aiter_relu2_mxfp4_routes(num_tokens, use_mask):
+@pytest.mark.parametrize("mxfp8", [False, True])
+def test_aiter_relu2_mxfp4_routes(num_tokens, use_mask, mxfp8):
     """One unweighted row per local route for gate-only ReLU² MXFP4 experts,
-    weights prepared as `AiterMxfp4Experts` prepares them."""
+    weights prepared as `AiterMxfp4Experts` prepares them. With `mxfp8`, both
+    GEMMs take MXFP8 activations (FlyDSL a8w4)."""
     from aiter import QuantType, dtypes, get_torch_quant
     from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
 
@@ -1041,6 +1043,8 @@ def test_aiter_relu2_mxfp4_routes(num_tokens, use_mask):
     )
 
     _assert_aiter_supported()
+    if mxfp8 and not rocm_aiter_ops.flydsl_moe_supports_relu2_routes():
+        pytest.skip("AITER without FlyDSL ReLU² routes (ROCm/aiter#9594)")
     torch.set_default_device("cuda")
     set_random_seed(0)
     hidden_dim, inter_dim, num_experts, top_k = 1024, 512, 8, 4
@@ -1083,6 +1087,7 @@ def test_aiter_relu2_mxfp4_routes(num_tokens, use_mask):
         topk_ids,
         expert_mask,
         torch.ones(num_tokens * top_k, 1, dtype=torch.float32),
+        mxfp8=mxfp8,
     )
 
     expected = torch.zeros(num_tokens, top_k, hidden_dim)
@@ -1092,6 +1097,13 @@ def test_aiter_relu2_mxfp4_routes(num_tokens, use_mask):
         act = gate.relu().square().bfloat16().float()
         expected[tokens, ks] = act @ ref_weights[1][slot].float().T
     local = _route_major_permuted_idx(topk_ids, expert_mask).view(-1) >= 0
+    if mxfp8:
+        # MXFP8 rounding of both GEMM inputs; ~28 dB at Ergo's shapes.
+        ref = expected.view(-1, hidden_dim)[local]
+        err = routes[local].float() - ref
+        sqnr_db = 10 * torch.log10(ref.square().sum() / err.square().sum())
+        assert sqnr_db > 20, f"SQNR {sqnr_db:.1f} dB"
+        return
     torch.testing.assert_close(
         routes[local].float(),
         expected.view(-1, hidden_dim)[local],
@@ -1443,7 +1455,8 @@ def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
         activation=MoEActivation.RELU2_NO_MUL,
     )
     # The oracle supplies no activation key for either of these two candidates.
-    # The fixed MXFP8 variant still cannot execute gate-only ReLU².
+    # The fixed MXFP8 variant runs gate-only ReLU² only when the user asks for
+    # MXFP8 MoE activations.
     supported, reason = AiterMxfp4Experts.is_supported_config(
         AiterMxfp4Experts, config, kMxfp4Static, None, config.activation_format
     )
@@ -1452,7 +1465,19 @@ def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
         AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
     )
     assert not supported
-    assert reason == "AITER ReLU² MXFP4 requires BF16 activations"
+    assert reason == (
+        "AITER ReLU² MXFP4 runs on BF16 activations unless "
+        "quantization_config.moe.activation is mxfp8"
+    )
+    if not rocm_aiter_ops.flydsl_moe_supports_relu2_routes():
+        return
+    import vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe as aiter_moe
+
+    monkeypatch.setattr(aiter_moe, "_user_requested_moe_mxfp8", lambda: True)
+    supported, reason = AiterMxfp4Mxfp8Experts.is_supported_config(
+        AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert supported, reason
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")

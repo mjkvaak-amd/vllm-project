@@ -532,6 +532,60 @@ _FLYDSL_RELU2_TILES = (
     ),
 )
 
+# (max tokens, block_m, stage-1 tiles, stage-2 tiles) of the MXFP8-activation
+# (a8w4) FlyDSL ReLU² route stages, fastest at Ergo's per-rank shapes on gfx950.
+_FLYDSL_RELU2_A8W4_TIERS = (
+    (
+        64,
+        32,
+        {"tile_n": 64, "tile_k": 256, "k_wave": 2},
+        {"tile_n": 64, "tile_k": 256, "use_async_copy": True},
+    ),
+    (
+        256,
+        32,
+        {"tile_n": 64, "tile_k": 256},
+        {"tile_n": 64, "tile_k": 256, "use_async_copy": True},
+    ),
+    (
+        1024,
+        32,
+        {"tile_n": 256, "tile_k": 256, "use_async_copy": True},
+        {"tile_n": 128, "tile_k": 256, "use_async_copy": True},
+    ),
+    (
+        None,
+        64,
+        {"tile_n": 256, "tile_k": 256, "use_async_copy": True},
+        {"tile_n": 256, "tile_k": 256, "use_async_copy": True},
+    ),
+)
+
+
+def _flydsl_relu2_a8w4_tiles(num_tokens: int) -> tuple[int, dict, dict]:
+    for max_tokens, block_m, stage1_tiles, stage2_tiles in _FLYDSL_RELU2_A8W4_TIERS:
+        if max_tokens is None or num_tokens <= max_tokens:
+            return block_m, stage1_tiles, stage2_tiles
+    raise AssertionError("unreachable")
+
+
+def _user_requested_moe_mxfp8() -> bool:
+    """Whether `quantization_config.moe.activation` asks for MXFP8."""
+    from vllm.config.quantization import user_activation_override
+
+    key, _ = user_activation_override("moe", get_current_vllm_config_or_none())
+    return key == kMxfp8Dynamic
+
+
+def flydsl_relu2_routes_fit(hidden_size: int, intermediate_size: int) -> bool:
+    """Whether AITER's FlyDSL gate-only ReLU² stages take this expert shape:
+    stage-1 K over 4 waves needs hidden % 1024, the tiles intermediate % 512."""
+    return (
+        hidden_size % 1024 == 0
+        and intermediate_size % 512 == 0
+        and rocm_aiter_ops.flydsl_moe_supports_relu2_routes()
+    )
+
 
 @cache
 def _ones(numel: int, device: torch.device) -> torch.Tensor:
@@ -595,15 +649,17 @@ def rocm_aiter_relu2_mxfp4_routes(
     topk_ids: torch.Tensor,
     expert_mask: torch.Tensor | None,
     ones: torch.Tensor,
+    mxfp8: bool = False,
 ) -> torch.Tensor:
     """One unweighted GEMM2 row per route, `[num_tokens * top_k, hidden]`, for
-    gate-only ReLU² MXFP4 experts with bf16 activations. Rows of routes to
+    gate-only ReLU² MXFP4 experts with bf16 activations, or with `mxfp8` the
+    activations of both GEMMs dynamically quantized to MXFP8. Rows of routes to
     experts on other ranks are unspecified.
 
     With FlyDSL, both stages run on one top-k sort and stage 2 writes each
-    route's row. With CK-Tile, stage 1 runs on the top-k sort and stage 2 on its
-    output re-sorted as top-1 rows, so that it writes each route's row instead
-    of summing the routes.
+    route's row. With CK-Tile (bf16 only), stage 1 runs on the top-k sort and
+    stage 2 on its output re-sorted as top-1 rows, so that it writes each
+    route's row instead of summing the routes.
     """
     from aiter import ActivationType
     from aiter.fused_moe import (
@@ -617,14 +673,13 @@ def rocm_aiter_relu2_mxfp4_routes(
     _, hidden_size, inter_dim = get_inter_dim(w1.shape, w2.shape)
     num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
     topk_ids = topk_ids.to(torch.int32)
-    if (
-        hidden_size % 1024 == 0
-        and inter_dim % 512 == 0
-        and rocm_aiter_ops.flydsl_moe_supports_relu2_routes()
-    ):
+    if flydsl_relu2_routes_fit(hidden_size, inter_dim):
         from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
 
-        block_m, stage1_tiles, stage2_tiles = _FLYDSL_RELU2_TILES[num_tokens > 64]
+        if mxfp8:
+            block_m, stage1_tiles, stage2_tiles = _flydsl_relu2_a8w4_tiles(num_tokens)
+        else:
+            block_m, stage1_tiles, stage2_tiles = _FLYDSL_RELU2_TILES[num_tokens > 64]
         sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
             topk_ids,
             ones.view(num_tokens, top_k),
@@ -637,22 +692,42 @@ def rocm_aiter_relu2_mxfp4_routes(
             # Stage 2 writes every row that is read: skip the sort's zero pass.
             output=hidden_states.new_empty(0, 0),
         )
+        a1, a1_scale = hidden_states, None
+        if mxfp8:
+            from aiter import dtypes
+            from aiter.ops.quant import fused_dynamic_mx_quant_moe_sort
+
+            # Quantized rows in sorted order, with their sorted E8M0 scales.
+            a1, a1_scale = fused_dynamic_mx_quant_moe_sort(
+                hidden_states,
+                sorted_ids,
+                num_valid_ids,
+                num_tokens,
+                top_k,
+                block_size=block_m,
+                quant_dtype=dtypes.fp8,
+            )
+        act_dtype = "fp8" if mxfp8 else "bf16"
         act = flydsl_moe_stage1(
-            hidden_states,
+            a1,
             w1,
             sorted_ids,
             sorted_expert_ids,
             num_valid_ids,
             topk=top_k,
             tile_m=block_m,
-            a_dtype="bf16",
+            a_dtype=act_dtype,
             b_dtype="fp4",
-            out_dtype="bf16",
+            # The MXFP8 stage 1 quantizes its output for stage 2 itself.
+            out_dtype=act_dtype,
             act="relu2",
             gate_mode="gate_only",
             w1_scale=w1_scale,
+            a1_scale=a1_scale,
+            **({"fp8_scale_rule": "ceil448"} if mxfp8 else {}),
             **stage1_tiles,
         )
+        act, a2_scale = act if mxfp8 else (act, None)
         routes = hidden_states.new_empty(num_tokens * top_k, hidden_size)
         flydsl_moe_stage2(
             act,
@@ -663,15 +738,23 @@ def rocm_aiter_relu2_mxfp4_routes(
             routes,
             top_k,
             tile_m=block_m,
-            a_dtype="bf16",
+            a_dtype=act_dtype,
             b_dtype="fp4",
+            out_dtype="bf16",
             mode="reduce",
             w2_scale=w2_scale,
+            a2_scale=a2_scale,
             return_per_slot=True,
             **stage2_tiles,
         )
         return routes
 
+    if mxfp8:
+        raise NotImplementedError(
+            "MXFP8-activation ReLU² routes need AITER's FlyDSL gate-only stages "
+            f"and hidden % 1024 == 0, intermediate % 512 == 0 (got {hidden_size}, "
+            f"{inter_dim})."
+        )
     block_m = _relu2_routes_block_m(num_tokens * top_k)
 
     sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
@@ -754,6 +837,8 @@ class AiterExperts(mk.FusedMoEExpertsModular):
 
     _AITER_QUANT_TYPE: AiterQuantType
     _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = True
+    # Whether the ReLU² per-route stages quantize their activations to MXFP8.
+    _RELU2_ROUTES_MXFP8 = False
 
     def _extra_fused_moe_kwargs(self) -> dict:
         """Leaf-specific extra kwargs for `rocm_aiter_fused_experts`."""
@@ -908,9 +993,15 @@ class AiterExperts(mk.FusedMoEExpertsModular):
                 topk_ids,
                 expert_map,
                 self._unit_route_weights(num_tokens * top_k, topk_ids.device),
+                mxfp8=self._RELU2_ROUTES_MXFP8,
             )
             self._finalize_routes(routes, topk_weights, topk_ids, expert_map, output)
             return
+        if self._RELU2_ROUTES_MXFP8 and activation == MoEActivation.RELU2_NO_MUL:
+            raise NotImplementedError(
+                "MXFP8-activation ReLU² experts run only as split per-route "
+                "FlyDSL stages (post-GEMM2 hook, BF16 unpadded input)."
+            )
 
         if hooked:
             # AITER's stage 2 sums the top-k routes. Run every route as its own
@@ -1326,8 +1417,29 @@ class AiterMxfp4Experts(AiterExperts):
     ) -> tuple[bool, str | None]:
         executed_key = cls.executed_activation_key(weight_key, activation_key)
         if moe_config.activation == MoEActivation.RELU2_NO_MUL:
-            if executed_key is not None or moe_config.in_dtype != torch.bfloat16:
-                return False, "AITER ReLU² MXFP4 requires BF16 activations"
+            if moe_config.in_dtype != torch.bfloat16:
+                return False, "AITER ReLU² MXFP4 requires BF16 inputs"
+            if executed_key == kMxfp8Dynamic:
+                # Opt-in: only AITER's FlyDSL gate-only stages run ReLU² on
+                # MXFP8 activations, and every call must take them.
+                if not _user_requested_moe_mxfp8():
+                    return False, (
+                        "AITER ReLU² MXFP4 runs on BF16 activations unless "
+                        "quantization_config.moe.activation is mxfp8"
+                    )
+                if not flydsl_relu2_routes_fit(
+                    moe_config.hidden_dim, moe_config.intermediate_size_per_partition
+                ):
+                    return False, (
+                        "MXFP8-activation ReLU² needs AITER's FlyDSL gate-only "
+                        "stages (ROCm/aiter#9594), hidden % 1024 and "
+                        "intermediate % 512"
+                    )
+                return super().is_supported_config(
+                    cls, moe_config, weight_key, activation_key, activation_format
+                )
+            if executed_key is not None:
+                return False, "AITER ReLU² MXFP4 requires BF16 or MXFP8 activations"
             if rocm_aiter_ops.get_aiter_activation_type("relu2") is None:
                 return False, "the installed AITER does not provide ReLU²"
         supported, reason = super().is_supported_config(
@@ -1359,7 +1471,10 @@ class AiterMxfp4Experts(AiterExperts):
 
 
 class AiterMxfp4Mxfp8Experts(AiterMxfp4Experts):
-    """Interleaved MXFP4 weights with MXFP8 activations from AITER or MoRI."""
+    """Interleaved MXFP4 weights with MXFP8 activations from AITER or MoRI, or
+    gate-only ReLU² MXFP4 weights on AITER's FlyDSL a8w4 stages."""
+
+    _RELU2_ROUTES_MXFP8 = True
 
     @staticmethod
     def executed_activation_key(

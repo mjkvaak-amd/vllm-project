@@ -569,7 +569,9 @@ def _aiter_deferred_activation_key(
             rocm_aiter_ops.get_fused_moe_situv2_activation()
         )
     elif config.activation == MoEActivation.RELU2_NO_MUL:
-        computed_key = None
+        computed_key = (
+            kMxfp8Dynamic if backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8 else None
+        )
     elif config.use_mxfp4_w4a4_dsv4:
         computed_key = kMxfp4Dynamic
     elif (
