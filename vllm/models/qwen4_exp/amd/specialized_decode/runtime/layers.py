@@ -41,7 +41,6 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa as qsa_
 from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
 from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
-from vllm.platforms import current_platform
 
 # Profiling: set True in the worker before the model is built (for example on
 # import of a ``--worker-extension-cls`` module) to build every launch with
@@ -410,10 +409,7 @@ def qsa_core(
     whole QSA; other ropes or metadata vLLM's prepare). `verify`: an MTP
     verify step, which runs vLLM's prepare and whose rows attend causally
     within their request (`per_row`)."""
-    from vllm.models.qwen4_exp.amd import qsa
-
     n = x.shape[0]
-    name = qsa._encode_layer_name(attn.layer_name)
     out = qkv.new_empty(n, attn.num_heads, attn.head_dim)
     gate = torch.empty_like(out)
     if _wide_qsa(attn):
@@ -485,10 +481,6 @@ def qsa_core(
             # padded rows: zero output, as vLLM's attention leaves them
             out[rows:].zero_()
             gate[rows:].zero_()
-    elif current_platform.opaque_attention_op():
-        torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
-            x, positions, qkv, out, gate, name
-        )
     else:
-        qsa.qwen4_exp_qsa_prepare_with_output(x, positions, qkv, out, gate, name)
+        attn._run_qsa(x, positions, None, None, None, out, qkv=qkv, gate=gate)
     return out.view(n, -1), gate.view(n, -1)
