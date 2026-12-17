@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The wide decode's stages on MI355X against float64 references with the
-stock path's rounding points, at the shapes of Qwen3.8-Flash-Next at TP2, one
-GPU (the TP exchange with one rank): the batch-tiled GEMM on each weight
+stock path's rounding points, at the shapes of Qwen3.8-Flash-Next at TP2 and
+TP1, one GPU (the TP exchange with one rank): the batch-tiled GEMM on each weight
 format, the gated residual (stats, mix, combine), the gated delta net (input
 projection + conv, recurrence + gated norm, out_proj into the exchange) and
 the MoE (router, routing, AITER-layout experts in place, combine).
@@ -66,6 +66,17 @@ ROWS = 128
 WIDTHS = [1, 2, 3, 4, 5, 8, 12, 16, 32, 128, 129, *range(136, 193, 8)]
 SMALL = [w for w in WIDTHS if w <= 16]
 CODECS = ["bf16", "int4"]
+
+
+def tp_cases(tp2, tp1):
+    """`pytest.param`s `(tp, *case)`: TP2's cases keep the ids they have
+    without `tp`, TP1's are `tp1-<case>`."""
+    params = []
+    for tp, cases, prefix in ((2, tp2, ""), (1, tp1, "tp1-")):
+        for case in cases:
+            case = case if isinstance(case, tuple) else (case,)
+            params.append(pytest.param(tp, *case, id=prefix + "-".join(map(str, case))))
+    return params
 
 
 def row_rel_l2(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> torch.Tensor:
@@ -793,7 +804,7 @@ def test_exchange_two_ranks(harness, mailboxes, rows, codec):
 # --------------------------------------------------------------------------
 
 
-def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
+def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
     """The GDN test launch. `conv_stride` and `ssm_stride` are the elements
     between two state slots (default: dense slots). vLLM pads the Mamba
     page to the attention page with prefix caching, so the slots of a real
@@ -812,11 +823,8 @@ def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import ld_i32x4
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         BLOCKS,
-        CONV_DIM,
         HIDDEN,
-        NV,
         THREADS,
-        VALUE_DIM,
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import (
@@ -825,7 +833,7 @@ def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
         tiled,
     )
 
-    chunks = max(gdn.proj_plan().per, gdn.out_plan().per)
+    chunks = max(gdn.proj_plan(sh).per, gdn.out_plan(sh.VALUE_DIM).per)
 
     @fx.struct
     class Smem:
@@ -834,9 +842,9 @@ def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
         red: fx.Array[fx.Float32, gdn.recur_lds_words(), 16]
         word: fx.Array[fx.Int32, 4, 16]
 
-    conv_stride = conv_stride or 3 * CONV_DIM
-    ssm_stride = ssm_stride or NV * 128 * 128
-    name = f"t_gdn_{rows}_{int(out)}_{conv_stride}_{ssm_stride}"
+    conv_stride = conv_stride or 3 * sh.CONV_DIM
+    ssm_stride = ssm_stride or sh.NV * 128 * 128
+    name = f"t_gdn_tp{sh.TP}_{rows}_{int(out)}_{conv_stride}_{ssm_stride}"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kern(
@@ -870,6 +878,7 @@ def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
         g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
         prologue(g)
         w = gdn.Bufs(
+            **sh._asdict(),
             qkvz=wq,
             qkvz_s=wq_scale,
             shuffled=False,
@@ -880,6 +889,7 @@ def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
             norm=normw,
         )
         b = gdn.Bufs(
+            **sh._asdict(),
             x=x,
             qkv=qkv,
             z=z,
@@ -897,26 +907,28 @@ def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
         # polls the projection's tagged outputs, as the layer kernels do
         pre = tiled.resident(rows)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
-        weights = tiled.Fp4Weights(wo, wo_scale, HIDDEN, VALUE_DIM, False)
+        weights = tiled.Fp4Weights(wo, wo_scale, HIDDEN, sh.VALUE_DIM, False)
         if fx.const_expr(pre):
             gtag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 9
             gdn.proj(g, gemm, w, b, rows, 0, gdn.proj_issue(g, w), gtag)
             gdn.recur(g, w, b, sm.red.ptr, rows, EPS, None, gtag)
-            out_w = tiled.issue_unit(bid, tid, weights, gdn.out_plan())
-            source = tagged.Pairs(g, core, VALUE_DIM, gtag)
+            out_w = tiled.issue_unit(bid, tid, weights, gdn.out_plan(sh.VALUE_DIM))
+            source = tagged.Pairs(g, core, sh.VALUE_DIM, gtag)
         else:
             # each GEMM's first weights preloaded, out_proj's during the
             # recurrence, as the layer kernels do up to ``tiled.PRELOAD_ROWS``
             proj_w = tiled.unit_preload(
-                gemm, gdn.proj_weights(w), gdn.proj_plan(), g.bid
+                gemm, gdn.proj_weights(w), gdn.proj_plan(sh), g.bid
             )
             gdn.proj(g, gemm, w, b, rows, 0, proj_w)
             grid_sync(g)
             out_w = None
             if fx.const_expr(out):
-                out_w = tiled.unit_preload(gemm, weights, gdn.out_plan(), g.bid)
+                out_w = tiled.unit_preload(
+                    gemm, weights, gdn.out_plan(sh.VALUE_DIM), g.bid
+                )
             gdn.recur(g, w, b, sm.red.ptr, rows, EPS)
-            source = tiled.Source(core, VALUE_DIM)
+            source = tiled.Source(core, sh.VALUE_DIM)
             if fx.const_expr(out):
                 grid_sync(g)
         if fx.const_expr(out):
@@ -930,8 +942,8 @@ def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
                 part,
                 ex.GroupTile(sm.tile.ptr, rows),
                 xch,
-                VALUE_DIM,
-                200,
+                sh.VALUE_DIM,
+                max(200, gdn.proj_plan(sh).groups),
                 out_w,
             )
 
@@ -993,48 +1005,47 @@ def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
     return launch
 
 
-@pytest.mark.parametrize("rows", WIDTHS)
-def test_gated_delta_net(harness, rows):
+@pytest.mark.parametrize("tp, rows", tp_cases(WIDTHS, (32, 64)))
+def test_gated_delta_net(harness, tp, rows):
     """Conv outputs and states, z, the recurrent states, the gated-norm core
     and out_proj through the exchange; padding rows (slot 0: rows 3 and the
     last, the last alone below five rows, none at one row) leave the states
     alone and give a zero core."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
+
     pads = sorted({min(3, rows - 1), rows - 1}) if rows > 1 else []
-    _check_gated_delta_net(harness, rows, pads, True)
+    _check_gated_delta_net(harness, shard(tp), rows, pads, True)
 
 
-@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
-def test_gated_delta_net_resident(harness, rows):
+@pytest.mark.parametrize("tp, rows", tp_cases([1, 2, 4, 8, 16], (1, 16)))
+def test_gated_delta_net_resident(harness, tp, rows):
     """The gated delta net at the resident widths, out_proj through the
     exchange; the last row of two or more pads."""
-    _check_gated_delta_net(harness, rows, [rows - 1] if rows > 1 else [], True)
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
 
-
-def _check_gated_delta_net(harness, rows, pads, out):
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BA,
-        CONV_DIM,
-        HIDDEN,
-        NV,
-        QKVZ,
-        VALUE_DIM,
+    _check_gated_delta_net(
+        harness, shard(tp), rows, [rows - 1] if rows > 1 else [], True
     )
+
+
+def _check_gated_delta_net(harness, sh, rows, pads, out):
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
 
     gen = torch.Generator().manual_seed(2)
     slots = rows + 9
     x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
-    wq_data, wq_scale, wq = mxfp4(QKVZ, HIDDEN, gen, 115, 121)
-    wba = (torch.randn(BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
-    wconv = (torch.randn(CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
-    a_log = torch.randn(NV, generator=gen) * 0.5
-    dt_bias = (torch.randn(NV, generator=gen) * 0.5).to(torch.bfloat16)
+    wq_data, wq_scale, wq = mxfp4(sh.QKVZ, HIDDEN, gen, 115, 121)
+    wba = (torch.randn(sh.BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
+    wconv = (torch.randn(sh.CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
+    a_log = torch.randn(sh.NV, generator=gen) * 0.5
+    dt_bias = (torch.randn(sh.NV, generator=gen) * 0.5).to(torch.bfloat16)
     normw = (1 + torch.randn(128, generator=gen) * 0.1).to(torch.bfloat16)
-    wo_data, wo_scale, wo = mxfp4(HIDDEN, VALUE_DIM, gen, 116, 121)
+    wo_data, wo_scale, wo = mxfp4(HIDDEN, sh.VALUE_DIM, gen, 116, 121)
     st_idx = (torch.randperm(slots - 1, generator=gen)[:rows] + 1).to(torch.int32)
     st_idx[pads] = 0
-    conv_state = torch.randn(slots, 3, CONV_DIM, generator=gen).to(torch.bfloat16)
-    ssm = torch.randn(slots, NV, 128, 128, generator=gen) * 0.05
+    conv_state = torch.randn(slots, 3, sh.CONV_DIM, generator=gen).to(torch.bfloat16)
+    ssm = torch.randn(slots, sh.NV, 128, 128, generator=gen) * 0.05
     conv_r, z_r, cs_r, ssm_r, core_r, y_r = ref.gated_delta_net(
         x, wq, wba, wconv, a_log, dt_bias, normw, wo, st_idx, conv_state, ssm, EPS
     )
@@ -1057,17 +1068,20 @@ def _check_gated_delta_net(harness, rows, pads, out):
             ssm=ssm,
         ).items()
     }
-    qkv_words, ba_words, core_words = gdn.handoff_words(rows)
+    qkv_words, ba_words, core_words = gdn.handoff_words(sh, rows)
     qkv = torch.zeros(qkv_words, dtype=torch.int32, device="cuda")
-    z = torch.zeros(rows, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
+    z = torch.zeros(rows, sh.VALUE_DIM, dtype=torch.bfloat16, device="cuda")
     ba = torch.zeros(ba_words, device="cuda")
     core = torch.zeros(core_words, dtype=torch.int32, device="cuda")
     part = torch.zeros(
-        max(gdn.proj_plan().partial_words(rows), gdn.out_plan().partial_words(rows)),
+        max(
+            gdn.proj_plan(sh).partial_words(rows),
+            gdn.out_plan(sh.VALUE_DIM).partial_words(rows),
+        ),
         device="cuda",
     )
     harness.mbox_t.zero_()
-    _gdn_kernel(rows, out)(
+    _gdn_kernel(sh, rows, out)(
         *[
             d[n].data_ptr()
             for n in (
@@ -1098,15 +1112,15 @@ def _check_gated_delta_net(harness, rows, pads, out):
     )
     torch.accelerator.synchronize()
     assert harness.health[0].item() == 0
-    if qkv_words == rows * QKVZ:  # tagged (bf16 pair, tag) pairs, z included
-        qkvz = qkv.view(rows, QKVZ // 2, 2)[:, :, 0].contiguous()
-        qkvz = qkvz.view(torch.bfloat16).view(rows, QKVZ)
-        qkv, z = qkvz[:, :CONV_DIM], qkvz[:, CONV_DIM:]
+    if qkv_words == rows * sh.QKVZ:  # tagged (bf16 pair, tag) pairs, z included
+        qkvz = qkv.view(rows, sh.QKVZ // 2, 2)[:, :, 0].contiguous()
+        qkvz = qkvz.view(torch.bfloat16).view(rows, sh.QKVZ)
+        qkv, z = qkvz[:, : sh.CONV_DIM], qkvz[:, sh.CONV_DIM :]
     else:
-        qkv = qkv.view(torch.bfloat16).view(rows, CONV_DIM)
-    if core_words == rows * VALUE_DIM:  # tagged (bf16 pair, tag) pairs
-        core = core.view(rows, VALUE_DIM // 2, 2)[:, :, 0].contiguous()
-    core = core.view(torch.bfloat16).view(rows, VALUE_DIM)
+        qkv = qkv.view(torch.bfloat16).view(rows, sh.CONV_DIM)
+    if core_words == rows * sh.VALUE_DIM:  # tagged (bf16 pair, tag) pairs
+        core = core.view(rows, sh.VALUE_DIM // 2, 2)[:, :, 0].contiguous()
+    core = core.view(torch.bfloat16).view(rows, sh.VALUE_DIM)
     assert rel(qkv, conv_r) < GDN_RTOL
     assert rel(z, z_r) < GDN_RTOL
     assert rel(d["conv_state"], cs_r) < GDN_RTOL
@@ -1179,8 +1193,10 @@ def _gdn_step(harness, rows, w, x, st_idx, conv_state, ssm):
         max(gdn.proj_plan().partial_words(rows), gdn.out_plan().partial_words(rows)),
         device="cuda",
     )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
+
     harness.mbox_t.zero_()
-    _gdn_kernel(rows, False, conv_state.stride(0), ssm.stride(0))(
+    _gdn_kernel(shard(2), rows, False, conv_state.stride(0), ssm.stride(0))(
         x.data_ptr(),
         *[
             w[n].data_ptr()
@@ -1313,10 +1329,11 @@ def test_gated_delta_net_prefix_cache_boundary(harness, rows):
 # the MoE: router, routing + activation quant, experts in place, combine
 # --------------------------------------------------------------------------
 
-RIP = 384  # the padded intermediate of a TP2 rank (320 real)
+# the experts' padded intermediate a rank, by TP (real: 320 at TP2, 640 at TP1)
+RIP = {1: 640, 2: 384}
 
 
-def _moe_kernel(rows, codec="bf16"):
+def _moe_kernel(sh, rows, codec="bf16"):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int64
@@ -1337,7 +1354,8 @@ def _moe_kernel(rows, codec="bf16"):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe, tiled
 
     digest = source_digest()  # FlyDSL does not hash the stages' sources
-    shape = moe.Shape(rows, RIP)
+    rip = RIP[sh.TP]
+    shape = moe.Shape(rows, rip, sh.RI)
     MoeLds = moe.lds_struct(shape)
 
     @fx.struct
@@ -1353,7 +1371,9 @@ def _moe_kernel(rows, codec="bf16"):
     class Smem:
         word: fx.Array[fx.Int32, 4, 16]
 
-    @flyc.kernel(name=f"t_moe_{rows}_{codec}", known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(
+        name=f"t_moe_tp{sh.TP}_{rows}_{codec}", known_block_size=[THREADS, 1, 1]
+    )
     def kern(
         x: Int64,
         w_gate: Int64,
@@ -1375,7 +1395,7 @@ def _moe_kernel(rows, codec="bf16"):
         folds: Int64,
         health: Int64,
     ):
-        _ = digest
+        _ = (digest, sh, rip)
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         alloc = fx.SharedAllocator()
         sm = alloc.allocate(Smem).peek()
@@ -1426,7 +1446,7 @@ def _moe_kernel(rows, codec="bf16"):
         health: Int64,
         stream: fx.Stream = default_stream,
     ):
-        _ = digest
+        _ = (digest, sh, rip)
         kern(
             x,
             w_gate,
@@ -1535,36 +1555,41 @@ def _skewed_picks(rows, gen):
 
 
 @pytest.mark.parametrize(
-    "rows, routing, codec",
-    [
-        (32, "random", "bf16"),
-        (128, "random", "bf16"),
-        (32, "hot", "bf16"),
-        (128, "skewed", "bf16"),
-        (128, "random", "int4"),
-        (192, "hot", "bf16"),
-        (192, "skewed", "bf16"),
-    ]
-    + [(w, "random", c) for w in (129, 136, 160, 192) for c in CODECS]
-    + [(w, "random", c) for w in SMALL for c in CODECS]
-    + [(w, "hot", "bf16") for w in (1, 4, 12)],
+    "tp, rows, routing, codec",
+    tp_cases(
+        [
+            (32, "random", "bf16"),
+            (128, "random", "bf16"),
+            (32, "hot", "bf16"),
+            (128, "skewed", "bf16"),
+            (128, "random", "int4"),
+            (192, "hot", "bf16"),
+            (192, "skewed", "bf16"),
+        ]
+        + [(w, "random", c) for w in (129, 136, 160, 192) for c in CODECS]
+        + [(w, "random", c) for w in SMALL for c in CODECS]
+        + [(w, "hot", "bf16") for w in (1, 4, 12)],
+        [(32, "hot", "bf16"), (64, "skewed", "bf16")],
+    ),
 )
-def test_moe(harness, rows, routing, codec):
+def test_moe(harness, tp, rows, routing, codec):
     """Routing (as sets: bf16 logits tie at the top-k boundary) and weights,
     then the rows whose routing agrees against the reference's MXFP4
     activations; at most a few rows may route differently. Narrow `hot`
-    (every row on the same experts) and `skewed` routings run split units
-    as intermediate halves; 192 hot rows fill over half a grid, so do not."""
+    (every row on the same experts) and `skewed` (from 128 rows) routings run
+    split units as intermediate halves; 192 hot rows fill over half a grid, so
+    do not."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         E_ALL,
         EXPERTS,
         HIDDEN,
-        RI,
         SLOTS,
         TOPK,
+        shard,
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe
 
+    sh = shard(tp)
     gen = torch.Generator().manual_seed(3)
     if routing == "random":
         x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
@@ -1573,9 +1598,10 @@ def test_moe(harness, rows, routing, codec):
         x, w_gate = _routed_inputs(gen, rows, [list(range(TOPK))] * rows)
     else:
         x, w_gate = _routed_inputs(gen, rows, _skewed_picks(rows, gen))
-    w13, w13s, w13d = _expert_weights(gen, E_ALL, 2 * RIP, HIDDEN, RI, HIDDEN)
-    w2, w2s, w2d = _expert_weights(gen, E_ALL, HIDDEN, RIP, HIDDEN, RI)
-    y_r, ids_r, ws_r = ref.moe(x, w_gate, w13d, w2d, EXPERTS, TOPK, RI, RIP)
+    rip = RIP[sh.TP]
+    w13, w13s, w13d = _lazy_expert_weights(gen, E_ALL, 2 * rip, HIDDEN, sh.RI, HIDDEN)
+    w2, w2s, w2d = _lazy_expert_weights(gen, E_ALL, HIDDEN, rip, HIDDEN, sh.RI)
+    y_r, ids_r, ws_r = ref.moe(x, w_gate, w13d, w2d, EXPERTS, TOPK, sh.RI, rip)
     logits_r = ref.bf(x.double() @ w_gate.double().T)
     top_v_r, _ = torch.topk(logits_r[:, :EXPERTS], TOPK + 1, dim=-1)
     non_tie = (top_v_r[:, TOPK - 1] - top_v_r[:, TOPK]) > MOE_LOGIT_MARGIN
@@ -1592,7 +1618,7 @@ def test_moe(harness, rows, routing, codec):
     mpart2 = torch.zeros(rows * SLOTS, HIDDEN, device="cuda")
     flags = torch.zeros(rows * SLOTS, dtype=torch.int32, device="cuda")
     harness.mbox_t.zero_()
-    _moe_kernel(rows, codec)(
+    _moe_kernel(sh, rows, codec)(
         *[d[n].data_ptr() for n in ("x", "w_gate", "w13", "w13s", "w2", "w2s")],
         part.data_ptr(),
         route.data_ptr(),
@@ -1620,7 +1646,16 @@ def test_moe(harness, rows, routing, codec):
     assert ws_err.max().item() < MOE_WS_ATOL
     # Replay identical fixed router expert IDs and weights for expert output check.
     y_fixed_r, _, _ = ref.moe(
-        x, w_gate, w13d, w2d, EXPERTS, TOPK, RI, RIP, ids=ids.long(), ws=ws.double()
+        x,
+        w_gate,
+        w13d,
+        w2d,
+        EXPERTS,
+        TOPK,
+        sh.RI,
+        RIP[sh.TP],
+        ids=ids.long(),
+        ws=ws.double(),
     )
     y = harness.exchange_y(rows, 2, codec).double().cpu()
     err = row_rel_l2(y, y_fixed_r)
@@ -1643,7 +1678,7 @@ def test_moe(harness, rows, routing, codec):
     assert marked == _split_assignments(ids)
     if routing == "random" and rows >= 32:
         assert marked == 0
-    if routing == "skewed":
+    if routing == "skewed" and rows >= 128:  # below, its units are whole
         assert marked > 0
     if routing == "hot":
         assert marked == (0 if rows == 192 else rows * SLOTS)
@@ -1666,7 +1701,10 @@ class _LazyDequant:
 
 
 def _lazy_expert_weights(gen, experts, rows, k, rows_real, k_real):
-    """`_expert_weights` with the dequantized copy made per expert on use."""
+    """MXFP4 experts [experts, rows, k] in AITER's shuffled layouts, zero past
+    `rows_real` rows of each half (`rows` covers two) and past `k_real`:
+    (data, scales [experts, rows, pad8(k / 32)], dequantized f32 per expert on
+    use)."""
     codes = torch.randint(0, 16, (experts, rows, k), generator=gen, dtype=torch.uint8)
     codes[:, :, k_real:] = 0
     cols = (k // 32 + 7) // 8 * 8
@@ -1687,39 +1725,56 @@ def _lazy_expert_weights(gen, experts, rows, k, rows_real, k_real):
 
 @pytest.fixture(scope="module")
 def small_moe_weights():
+    """`weights(tp)`: the experts at `tp` on the device, with their
+    dequantized references, built on first use."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         E_ALL,
         HIDDEN,
-        RI,
+        shard,
     )
 
-    gen = torch.Generator().manual_seed(5)
-    w13, w13s, w13d = _lazy_expert_weights(gen, E_ALL, 2 * RIP, HIDDEN, RI, HIDDEN)
-    w2, w2s, w2d = _lazy_expert_weights(gen, E_ALL, HIDDEN, RIP, HIDDEN, RI)
-    dev = {n: v.cuda() for n, v in dict(w13=w13, w13s=w13s, w2=w2, w2s=w2s).items()}
-    return dev, w13d, w2d
+    built = {}
+
+    def weights(tp):
+        if tp not in built:
+            sh, rip = shard(tp), RIP[tp]
+            gen = torch.Generator().manual_seed(5)
+            w13, w13s, w13d = _lazy_expert_weights(
+                gen, E_ALL, 2 * rip, HIDDEN, sh.RI, HIDDEN
+            )
+            w2, w2s, w2d = _lazy_expert_weights(gen, E_ALL, HIDDEN, rip, HIDDEN, sh.RI)
+            dev = {
+                n: v.cuda() for n, v in dict(w13=w13, w13s=w13s, w2=w2, w2s=w2s).items()
+            }
+            built[tp] = dev, w13d, w2d
+        return built[tp]
+
+    return weights
 
 
 @pytest.mark.parametrize(
-    "rows, routing, codec",
-    [
-        (1, "picked", "bf16"),
-        (2, "picked", "bf16"),
-        (3, "picked", "bf16"),
-        (4, "picked", "bf16"),
-        (5, "picked", "bf16"),
-        (7, "shared", "bf16"),
-        (8, "picked", "bf16"),
-        (8, "random", "bf16"),
-        (8, "hot", "bf16"),
-        (8, "shared", "bf16"),
-        (8, "inactive", "bf16"),
-        (8, "picked", "int4"),
-        (12, "picked", "bf16"),
-        (12, "inactive", "bf16"),
-    ],
+    "tp, rows, routing, codec",
+    tp_cases(
+        [
+            (1, "picked", "bf16"),
+            (2, "picked", "bf16"),
+            (3, "picked", "bf16"),
+            (4, "picked", "bf16"),
+            (5, "picked", "bf16"),
+            (7, "shared", "bf16"),
+            (8, "picked", "bf16"),
+            (8, "random", "bf16"),
+            (8, "hot", "bf16"),
+            (8, "shared", "bf16"),
+            (8, "inactive", "bf16"),
+            (8, "picked", "int4"),
+            (12, "picked", "bf16"),
+            (12, "inactive", "bf16"),
+        ],
+        [(1, "picked", "bf16"), (12, "picked", "bf16")],
+    ),
 )
-def test_moe_small(harness, small_moe_weights, rows, routing, codec):
+def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
     """The small-batch MoE path (rows <= `moe.SMALL_MAX`: GEMV router, local
     routing, gate/up pieces, down by output owners into the exchange) against
     the reference, as `test_moe`. `picked`: every row its own 10 experts
@@ -1731,14 +1786,15 @@ def test_moe_small(harness, small_moe_weights, rows, routing, codec):
         E_ALL,
         EXPERTS,
         HIDDEN,
-        RI,
         SLOTS,
         TOPK,
+        shard,
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe
 
+    sh = shard(tp)
     assert moe.small(rows)
-    dev, w13d, w2d = small_moe_weights
+    dev, w13d, w2d = small_moe_weights(tp)
     gen = torch.Generator().manual_seed(rows)
     idle = 3 if routing == "inactive" else 0
     if routing == "random":
@@ -1761,7 +1817,7 @@ def test_moe_small(harness, small_moe_weights, rows, routing, codec):
         x, w_gate = _routed_inputs(gen, rows, picks)
         if idle:
             x[rows - idle :] = 0
-    y_r, ids_r, ws_r = ref.moe(x, w_gate, w13d, w2d, EXPERTS, TOPK, RI, RIP)
+    y_r, ids_r, ws_r = ref.moe(x, w_gate, w13d, w2d, EXPERTS, TOPK, sh.RI, RIP[sh.TP])
     logits_r = ref.bf(x[: rows - idle].double() @ w_gate.double().T)
     top_v_r, _ = torch.topk(logits_r[:, :EXPERTS], TOPK + 1, dim=-1)
     non_tie = (top_v_r[:, TOPK - 1] - top_v_r[:, TOPK]) > MOE_LOGIT_MARGIN
@@ -1774,7 +1830,7 @@ def test_moe_small(harness, small_moe_weights, rows, routing, codec):
     mpart2 = torch.zeros(rows * SLOTS, HIDDEN, device="cuda")
     flags = torch.zeros(rows * SLOTS, dtype=torch.int32, device="cuda")
     harness.mbox_t.zero_()
-    _moe_kernel(rows, codec)(
+    _moe_kernel(sh, rows, codec)(
         x.cuda().data_ptr(),
         w_gate.cuda().data_ptr(),
         *[dev[n].data_ptr() for n in ("w13", "w13s", "w2", "w2s")],
@@ -1822,8 +1878,8 @@ def test_moe_small(harness, small_moe_weights, rows, routing, codec):
         w2d,
         EXPERTS,
         TOPK,
-        RI,
-        RIP,
+        sh.RI,
+        RIP[sh.TP],
         ids=ids.long(),
         ws=ws.double(),
     )
@@ -1843,9 +1899,10 @@ def test_moe_small(harness, small_moe_weights, rows, routing, codec):
 
 
 def test_decode_widths_take_every_capture_size():
-    """Every CUDA graph capture size in 1-192 gets a build (vLLM pads a step
-    to the smallest captured width that holds it), and a build of any width
-    in that range is valid."""
+    """Every CUDA graph capture size in 1-192 at TP2, 1-64 at TP1, gets a
+    build (vLLM pads a step to the smallest captured width that holds it),
+    and a build of any width in that range is valid; a TP the kernels are not
+    built for has none."""
     from vllm.config import CompilationConfig, VllmConfig
     from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode_widths
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layer import LayerBuild
@@ -1855,33 +1912,72 @@ def test_decode_widths_take_every_capture_size():
     config.compilation_config = CompilationConfig(
         cudagraph_capture_sizes=[*widths, 193, 200, 256]
     )
-    assert decode_widths(config) == widths
-    for rows in range(1, 193):
-        LayerBuild(kind="gdn", tokens=rows, tp=2)
-    for rows in (0, 193):
-        with pytest.raises(ValueError):
-            LayerBuild(kind="gdn", tokens=rows, tp=2)
+    for tp, cap in ((2, 192), (1, 64)):
+        config.parallel_config.tensor_parallel_size = tp
+        assert decode_widths(config) == tuple(w for w in widths if w <= cap)
+        for rows in range(1, cap + 1):
+            LayerBuild(kind="gdn", tokens=rows, tp=tp)
+        for rows in (0, cap + 1):
+            with pytest.raises(ValueError):
+                LayerBuild(kind="gdn", tokens=rows, tp=tp)
+    config.parallel_config.tensor_parallel_size = 4
+    assert decode_widths(config) == ()
+    with pytest.raises(ValueError):
+        LayerBuild(kind="gdn", tokens=1, tp=3)
+
+
+def test_unsupported_tp_is_refused_with_every_reason():
+    """TP4 under `--monokernel` gets the aggregated config-time refusal (the
+    TP and the other reasons, here expert parallelism), not `shard`'s
+    ValueError nor a capture-size reason (it has no cap)."""
+    from types import SimpleNamespace
+
+    from vllm.config import VllmConfig
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+        specialized_decode_config,
+    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+    config = VllmConfig()
+    config.kernel_config.monokernel = True
+    config.parallel_config.tensor_parallel_size = 4
+    config.parallel_config.enable_expert_parallel = True
+    config.model_config = SimpleNamespace(
+        enable_sleep_mode=False,
+        dtype=torch.bfloat16,
+        hf_text_config=SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES))),
+    )
+    with pytest.raises(ValueError) as refusal:
+        specialized_decode_config(config)
+    message = str(refusal.value)
+    assert "TP 4 (TP1 or TP2 only)" in message
+    assert "expert parallelism" in message
+    assert "no CUDA graph capture size" not in message
 
 
 @pytest.mark.parametrize(
-    "level, min_mb, min_kb, rows, codec",
-    [
-        ("NONE", 0, 0, 192, "bf16"),
-        ("INT3", 0, 0, 192, "bf16"),
-        ("FP", 0, 0, 192, "bf16"),
-        ("INT4", 2, 0, 1, "bf16"),
-        ("INT4", 2, 0, 192, "bf16"),
-        ("INT4", 0, 0, 1, "int4"),
-        ("INT4", 0, 0, 192, "int4"),
-        ("INT4", 0, 256, 51, "bf16"),
-        ("INT4", 0, 256, 52, "int4"),
-    ],
+    "tp, level, min_mb, min_kb, rows, codec",
+    tp_cases(
+        [
+            ("NONE", 0, 0, 192, "bf16"),
+            ("INT3", 0, 0, 192, "bf16"),
+            ("FP", 0, 0, 192, "bf16"),
+            ("INT4", 2, 0, 1, "bf16"),
+            ("INT4", 2, 0, 192, "bf16"),
+            ("INT4", 0, 0, 1, "int4"),
+            ("INT4", 0, 0, 192, "int4"),
+            ("INT4", 0, 256, 51, "bf16"),
+            ("INT4", 0, 256, 52, "int4"),
+        ],
+        [("INT4", 0, 0, 192, "bf16")],
+    ),
 )
 def test_allreduce_codec_follows_quickreduce(
-    monkeypatch, level, min_mb, min_kb, rows, codec
+    monkeypatch, tp, level, min_mb, min_kb, rows, codec
 ):
     """The TP exchange quantizes to INT4 only when QuickReduce is set to INT4
-    and the bf16 payload exceeds QuickReduce's TP2 byte thresholds."""
+    and the bf16 payload exceeds QuickReduce's TP2 byte thresholds; at TP1
+    nothing is reduced, so it is exact whatever the setting."""
     from vllm.models.qwen4_exp.amd.specialized_decode.runtime.layers import (
         allreduce_codec,
     )
@@ -1889,7 +1985,7 @@ def test_allreduce_codec_follows_quickreduce(
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", level)
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", str(min_mb))
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", str(min_kb))
-    assert allreduce_codec(rows) == codec
+    assert allreduce_codec(tp, rows) == codec
 
 
 def test_unsupported_rejects_batch_invariant(monkeypatch):
@@ -2318,7 +2414,7 @@ def test_qsa_sparse_attention_dense(rows, spread):
         assert rel(out.float(), expect) < QSA_ATTN_RTOL
 
 
-def _qsa_proj_kernel(rows):
+def _qsa_proj_kernel(sh, rows):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int64
@@ -2332,14 +2428,14 @@ def _qsa_proj_kernel(rows):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, THREADS
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa, tiled
 
-    chunks = max(qsa.qkv_plan().per, qsa.ix_plan().per)  # a resident unit's K slice
+    chunks = max(qsa.qkv_plan(sh).per, qsa.ix_plan().per)  # a resident unit's K slice
 
     @fx.struct
     class Smem:
         stage: fx.Array[fx.Int32, tiled.stage_words(rows, chunks), 16]
         word: fx.Array[fx.Int32, 4, 16]
 
-    @flyc.kernel(name=f"t_qsa_proj_{rows}", known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(name=f"t_qsa_proj_tp{sh.TP}_{rows}", known_block_size=[THREADS, 1, 1])
     def kern(
         x: Int64,
         w_qkv: Int64,
@@ -2357,7 +2453,7 @@ def _qsa_proj_kernel(rows):
         g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
         prologue(g)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
-        qsa.proj(g, gemm, w_qkv, w_ix, x, qkv, ix, part, rows)
+        qsa.proj(g, gemm, sh, w_qkv, w_ix, x, qkv, ix, part, rows)
 
     @flyc.jit
     def launch(
@@ -2380,26 +2476,29 @@ def _qsa_proj_kernel(rows):
     return launch
 
 
-@pytest.mark.parametrize("rows", [1, 4, 8, 16, 128, 136, 192])
-def test_qsa_proj(harness, rows):
+@pytest.mark.parametrize(
+    "tp, rows", tp_cases([1, 4, 8, 16, 128, 136, 192], (1, 16, 64))
+)
+def test_qsa_proj(harness, tp, rows):
     """qsa_front's projection phase: `x @ W_qkv.T` and `x @ W_ix.T` (bf16
     weights in vLLM's row-major layout), f32 accumulation of exact bf16
     products rounded to bf16 once, against float64 and against torch's bf16
     GEMM (the stock `qkv_proj` / `index_qk_proj`); rows past the step
     untouched."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN, shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
 
+    sh = shard(tp)
     gen = torch.Generator().manual_seed(rows)
     x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
-    w_qkv = (torch.randn(qsa.QKV, HIDDEN, generator=gen) * 0.05).to(torch.bfloat16)
+    w_qkv = (torch.randn(sh.QKV, HIDDEN, generator=gen) * 0.05).to(torch.bfloat16)
     w_ix = (torch.randn(qsa.IX, HIDDEN, generator=gen) * 0.05).to(torch.bfloat16)
     dev = torch.device("cuda")
     xd, wqd, wid = x.to(dev), w_qkv.to(dev), w_ix.to(dev)
-    qkv = torch.full((rows + 1, qsa.QKV), 7.0, dtype=torch.bfloat16, device=dev)
+    qkv = torch.full((rows + 1, sh.QKV), 7.0, dtype=torch.bfloat16, device=dev)
     ix = torch.full((rows + 1, qsa.IX), 7.0, dtype=torch.bfloat16, device=dev)
-    part = torch.zeros(qsa.partial_words(rows), device=dev)
-    launch = _qsa_proj_kernel(rows)
+    part = torch.zeros(qsa.partial_words(sh, rows), device=dev)
+    launch = _qsa_proj_kernel(sh, rows)
     for _ in range(2):  # the fold counters reset themselves
         launch(
             xd.data_ptr(),
@@ -2749,8 +2848,10 @@ def _two_sided_gdn(harness) -> dict:
         max(gdn.proj_plan().partial_words(rows), gdn.out_plan().partial_words(rows)),
         device="cuda",
     )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
+
     harness.mbox_t.zero_()
-    _gdn_kernel(rows, True)(
+    _gdn_kernel(shard(2), rows, True)(
         *[
             d[n].data_ptr()
             for n in (
