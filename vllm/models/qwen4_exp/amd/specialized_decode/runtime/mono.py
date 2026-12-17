@@ -1506,9 +1506,12 @@ def build_specialized_decode(model, vllm_config: VllmConfig) -> MonoDecode | Non
     kc = getattr(vllm_config, "kernel_config", None)
     if kc is None or not getattr(kc, "monokernel", False):
         return None
-    # TP2 is served by the wide specialized decode (initialized on
-    # Qwen4ExpForCausalLM before Qwen4ExpModel).
-    if vllm_config.parallel_config.tensor_parallel_size == 2:
+    # TP2 and Qwen3.8-Flash-Next are served by the wide specialized decode
+    # (initialized on Qwen4ExpForCausalLM before Qwen4ExpModel).
+    from ..wide import layout as L
+
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    if tp != 1 or vllm_config.model_config.hf_text_config.hidden_size == L.HIDDEN:
         return None
     reasons = unsupported(vllm_config)
     if reasons:
